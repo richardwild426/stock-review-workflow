@@ -9,6 +9,7 @@ __pycache__/
 
 # Config secrets
 config/cookies.txt
+config/up-list.yaml
 
 # OS
 .DS_Store
