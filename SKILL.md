@@ -1,6 +1,6 @@
 ---
 name: bilibili-stock-monitor
-description: Monitor specified Bilibili UP creators for new stock review videos, analyze them and push structured reports to Feishu. Trigger on: "UP主监控", "bilibili monitor", "stock review monitor", "UP主复盘", "监控UP主", "bilibili stock monitor", "扫描UP主". Also runs as a daily cron job on trading days.
+description: "Monitor specified Bilibili UP creators for new stock review videos, analyze them and push structured reports to Feishu. Trigger on: \"UP主监控\", \"bilibili monitor\", \"stock review monitor\", \"UP主复盘\", \"监控UP主\", \"bilibili stock monitor\", \"扫描UP主\". Also runs as a daily cron job on trading days."
 ---
 
 # Bilibili Stock Review Monitor
