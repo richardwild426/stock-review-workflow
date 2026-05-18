@@ -28,6 +28,7 @@ MIXIN_KEY_ENC_TAB = [
 ]
 
 NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
+VIDEO_INFO_URL = "https://api.bilibili.com/x/web-interface/view"
 WBI_ARC_SEARCH_URL = "https://api.bilibili.com/x/space/wbi/arc/search"
 
 HEADERS = {
@@ -249,3 +250,33 @@ class BiliAPI:
                     return all_videos
 
         return all_videos
+
+
+def get_video_info(bvid: str) -> dict | None:
+    """Fetch video metadata by BVid.
+
+    Returns dict with keys: bvid, title, owner, pubdate, page_url.
+    """
+    try:
+        resp = requests.get(VIDEO_INFO_URL, params={"bvid": bvid},
+                           headers=HEADERS, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("code") != 0:
+            print(f"[ERROR] 获取视频信息失败: {data.get('message')}", file=sys.stderr)
+            return None
+        v = data["data"]
+        return {
+            "bvid": v["bvid"],
+            "title": v.get("title", ""),
+            "owner": {
+                "name": v.get("owner", {}).get("name", ""),
+                "mid": v.get("owner", {}).get("mid", ""),
+            },
+            "pubdate": v.get("pubdate", 0),
+            "desc": v.get("desc", ""),
+            "page_url": f"https://www.bilibili.com/video/{v['bvid']}",
+        }
+    except Exception as e:
+        print(f"[ERROR] 获取视频信息异常: {e}", file=sys.stderr)
+        return None

@@ -16,7 +16,7 @@ TERMINAL_STATES = {"done", "skipped_too_short", "skipped_no_audio"}
 
 VALID_STATES = {
     "discovered", "transcribed", "analyzed", "notified", "done",
-    "transcribe_err", "analyze_err", "notify_err",
+    "discovered_err", "transcribe_err", "analyze_err", "notify_err",
     "skipped_too_short", "skipped_no_audio",
 }
 

@@ -7,7 +7,7 @@
 - **UP 主监控**：通过 B 站 API 定时获取指定 UP 主的最新投稿
 - **WBI 签名**：自动处理 B 站 WBI 签名，密钥每日自动刷新
 - **语音转录**：FunASR 高速中文 ASR（10 分钟音频约 22 秒）
-- **结构化摘要**：大盘/外围/板块/纪律/后市 五段分析
+- **结构化摘要**：大盘/板块/操作理念/后市策略 四段分析
 - **飞书推送**：自动发送到指定群聊，每条视频独立推送
 - **交易日过滤**：自动跳过非交易日（周末、法定节假日）
 - **状态机**：支持中断续跑、失败重试
@@ -108,6 +108,6 @@ bilibili-monitor/
 ## 注意事项
 
 - **FunASR 首次运行**：需下载约 2-3GB 模型
-- **分析由 LLM 执行**：转录完成后，SKILL.md 指导智能体根据 review-prompt.md 生成报告
-- **飞书权限**：确保 lark-im 技能已配置且有群消息发送权限
+- **分析由 LLM 执行**：pipeline.py 直接调用 ~/.clacky/config.yml 中配置的 OpenAI-compatible API 生成报告
+- **飞书发送**：直接使用 Feishu OpenAPI（读取 ~/.clacky/channels.yml），需配置 app_id/app_secret
 - **Cookie 可选**：公开投稿无需 Cookie；需登录可见的视频才需要配置 cookies.txt

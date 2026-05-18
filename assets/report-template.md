@@ -7,22 +7,18 @@
 
 ---
 
-## 一、当日大盘整体研判
+## 一、大盘核心判断
 
-{{market_summary}}
+{{market_analysis}}
 
-## 二、外围联动分析
-
-{{peripheral_analysis}}
-
-## 三、各板块逐条复盘
+## 二、板块逐一梳理
 
 {{sector_analysis}}
 
-## 四、实操买卖纪律
+## 三、个人操作&核心交易理念
 
-{{trading_discipline}}
+{{trading_philosophy}}
 
-## 五、明日重点 + 后市展望
+## 四、后市操作总策略
 
-{{outlook}}
+{{future_strategy}}

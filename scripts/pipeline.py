@@ -402,7 +402,8 @@ def cleanup_video(video_path: Path):
 
 
 def process_single_video(video_info: dict, config: dict,
-                         dry_run: bool = False) -> dict:
+                         dry_run: bool = False,
+                         skip_notify: bool = False) -> dict:
     """Process a single video through the full pipeline.
 
     Returns a result dict with status and details.
@@ -410,6 +411,7 @@ def process_single_video(video_info: dict, config: dict,
     bvid = video_info["bvid"]
     store = StateStore(DATA_DIR / "state.json")
     result = {"bvid": bvid, "title": video_info.get("title", ""), "status": "pending"}
+    video_path = None
 
     if dry_run:
         print(f"[DRY RUN] 跳过处理: {bvid} - {video_info.get('title', '')}",
@@ -430,44 +432,77 @@ def process_single_video(video_info: dict, config: dict,
         else:
             video_path = VIDEOS_DIR / f"{bvid}.mp4"
             if not video_path.exists():
-                video_path = download_video(bvid, video_info.get("page_url", ""))
+                # Try other extensions
+                found = False
+                for ext in (".mp4", ".flv", ".mkv"):
+                    p = VIDEOS_DIR / f"{bvid}{ext}"
+                    if p.exists():
+                        video_path = p
+                        found = True
+                        break
+                if not found:
+                    video_path = download_video(bvid, video_info.get("page_url", ""))
+                    if not video_path:
+                        store.mark(bvid, "discovered_err", error="下载失败")
+                        result["status"] = "download_failed"
+                        return result
 
         # Step 2: Transcribe
         current_state = store.get(bvid)
         if current_state and current_state.get("status") == "discovered":
             transcribe_result = transcribe_video(video_path, bvid)
             if not transcribe_result:
+                store.mark(bvid, "transcribe_err", error="转录失败")
                 cleanup_video(video_path)
                 result["status"] = "transcribe_failed"
                 return result
 
             subtitle_file, method = transcribe_result
-            subtitle_text = subtitle_file.read_text(encoding="utf-8")
             store.mark(bvid, "transcribed", method=method,
                        subtitle_file=str(subtitle_file),
-                       subtitle_length=len(subtitle_text))
+                       subtitle_length=len(subtitle_file.read_text(encoding="utf-8")))
 
-        # Step 3: Analyze (LLM generates report via skill workflow)
+        # Step 3: Analyze (LLM generates report)
         current_state = store.get(bvid)
         if current_state and current_state.get("status") == "transcribed":
             report_file = analyze_and_report(
                 Path(current_state["subtitle_file"]), bvid, video_info
             )
-            if report_file:
-                store.mark(bvid, "analyzed", report_file=str(report_file))
+            if not report_file:
+                store.mark(bvid, "analyze_err", error="LLM 分析失败")
+                cleanup_video(video_path)
+                result["status"] = "analyze_failed"
+                return result
+            store.mark(bvid, "analyzed", report_file=str(report_file))
 
-        # Step 4: Push to Feishu
+        # Step 4: Push to Feishu (skip if single-video mode with skip_notify)
         current_state = store.get(bvid)
         if current_state and current_state.get("status") == "analyzed":
+            if skip_notify:
+                print(f"[INFO] 跳过飞书推送 (单条模式)", file=sys.stderr)
+                cleanup_video(video_path)
+                result["status"] = "done_no_notify"
+                return result
+
             report_file = Path(current_state["report_file"])
             report_content = report_file.read_text(encoding="utf-8")
 
-            # Remove subtitle content from final report (keep header + LLM output)
             notify_cfg = config.get("notify", {})
             chat_id = notify_cfg.get("lark_chat_id", "")
             max_chars = int(notify_cfg.get("max_message_chars", 30000))
 
-            push_to_feishu(report_content, chat_id, video_info, max_chars)
+            if not chat_id:
+                store.mark(bvid, "notify_err", error="飞书 chat_id 未配置")
+                cleanup_video(video_path)
+                result["status"] = "notify_failed"
+                return result
+
+            send_ok = push_to_feishu(report_content, chat_id, video_info, max_chars)
+            if not send_ok:
+                store.mark(bvid, "notify_err", error="飞书发送失败")
+                cleanup_video(video_path)
+                result["status"] = "notify_failed"
+                return result
             store.mark(bvid, "notified")
 
         # Step 5: Done + cleanup
@@ -476,11 +511,39 @@ def process_single_video(video_info: dict, config: dict,
         result["status"] = "done"
 
     except Exception as e:
-        print(f"[ERROR] 处理 {bvid} 时出错: {e}", file=sys.stderr)
-        store.mark(bvid, "analyzed_err", error=str(e))
+        print(f"[ERROR] 处理 {bvid} 时异常: {e}", file=sys.stderr)
+        current_state = store.get(bvid)
+        status = current_state.get("status") if current_state else None
+        if status in ("discovered", "discovered_err"):
+            store.mark(bvid, "discovered_err", error=str(e))
+        elif status == "transcribed":
+            store.mark(bvid, "analyze_err", error=str(e))
+        elif status in ("analyzed", "notified"):
+            store.mark(bvid, "notify_err", error=str(e))
+        else:
+            store.mark(bvid, "discovered_err", error=str(e))
+        cleanup_video(video_path)
         result["status"] = f"error: {e}"
 
     return result
+
+
+def extract_bvid_from_url(url: str) -> str:
+    """Extract BVid from a Bilibili video URL.
+
+    Supports formats like:
+    - https://www.bilibili.com/video/BV1xx4y1c7mF
+    - https://b23.tv/xxx (short link, not resolved here)
+    - BV1xx4y1c7mF (raw BVid)
+    """
+    if url.startswith("BV") or url.startswith("bv"):
+        return url
+    # Extract from URL
+    import re
+    match = re.search(r"(BV[\w]+)", url)
+    if match:
+        return match.group(1)
+    raise ValueError(f"无法从 URL 提取 BVid: {url}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -497,7 +560,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--skip-trading-check", action="store_true",
                    help="跳过交易日检查")
     p.add_argument("--bvid", type=str,
-                   help="只处理指定 BVid（单条模式）")
+                   help="只处理指定 BVid（单条模式，跳过 discover）")
+    p.add_argument("--url", type=str,
+                   help="B 站视频 URL（单条模式，跳过 discover）")
+    p.add_argument("--no-notify", action="store_true",
+                   help="单条模式下不推送飞书")
     args = p.parse_args(argv)
 
     if not args.config.exists():
@@ -508,6 +575,35 @@ def main(argv: list[str] | None = None) -> int:
     config = yaml.safe_load(args.config.read_text())
     store = StateStore(args.state_file)
 
+    # --- Single video mode: skip discover ---
+    if args.bvid or args.url:
+        bvid = args.bvid or extract_bvid_from_url(args.url)
+        page_url = args.url or f"https://www.bilibili.com/video/{bvid}"
+
+        # Fetch video metadata from Bilibili API
+        from bilibili_api import get_video_info
+        video_meta = get_video_info(bvid)
+        if not video_meta:
+            print(f"[ERROR] 无法获取视频信息: {bvid}", file=sys.stderr)
+            return 1
+
+        video_info = {
+            "bvid": bvid,
+            "page_url": page_url,
+            "title": video_meta.get("title", ""),
+            "owner_name": video_meta.get("owner", {}).get("name", ""),
+            "uid": video_meta.get("owner", {}).get("mid", ""),
+            "pubdate": video_meta.get("pubdate", 0),
+        }
+
+        skip_notify = args.no_notify
+        result = process_single_video(video_info, config,
+                                      dry_run=args.dry_run,
+                                      skip_notify=skip_notify)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["status"] in ("done", "done_no_notify", "dry_run") else 1
+
+    # --- Scan mode: discover new videos from watchlist ---
     # Trading day check
     if not args.skip_trading_check:
         if not is_trading_day():
