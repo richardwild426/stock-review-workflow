@@ -1,0 +1,11 @@
+# Bilibili cookies (Netscape format)
+# Export using Chrome extension "Get cookies.txt LOCALLY"
+# Save this file as config/cookies.txt (gitignored)
+#
+# Only needed if you want to download videos that require login.
+# Public submissions work without cookies.
+#
+# .bilibili.com	TRUE	/	FALSE	0	SESSDATA	xxxxx
+# .bilibili.com	TRUE	/	FALSE	0	bili_jct	xxxxx
+# .bilibili.com	TRUE	/	FALSE	0	DedeUserID	xxxxx
+# .bilibili.com	TRUE	/	FALSE	0	DedeUserID__ckMd5	xxxxx
