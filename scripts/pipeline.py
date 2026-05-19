@@ -203,38 +203,14 @@ def analyze_and_report(subtitle_file: Path, bvid: str,
     return report_file
 
 
-def _get_feishu_token(domain: str, app_id: str, app_secret: str) -> str | None:
-    """Get Feishu tenant_access_token."""
-    import requests
-    token_resp = requests.post(
-        f"{domain}/open-apis/auth/v3/tenant_access_token/internal",
-        json={"app_id": app_id, "app_secret": app_secret},
-        timeout=10,
-    )
-    token_data = token_resp.json()
-    if token_data.get("code") != 0:
-        print(f"[ERROR] 获取 token 失败: {token_data}", file=sys.stderr)
+def _load_webhook_url(config: dict) -> str | None:
+    """Load Feishu custom bot webhook URL from up-list.yaml config."""
+    notify_cfg = config.get("notify", {})
+    webhook_url = notify_cfg.get("webhook_url", "")
+    if not webhook_url:
+        print("[ERROR] 飞书 webhook_url 未配置，请在 config/up-list.yaml 中设置", file=sys.stderr)
         return None
-    return token_data["tenant_access_token"]
-
-
-def _load_feishu_config() -> tuple[str, str, str] | None:
-    """Load Feishu config from channels.yml. Returns (app_id, app_secret, domain) or None."""
-    cfg_file = Path.home() / ".clacky" / "channels.yml"
-    if not cfg_file.exists():
-        print(f"[ERROR] 飞书配置文件不存在: {cfg_file}", file=sys.stderr)
-        return None
-
-    ch_cfg = yaml.safe_load(cfg_file.read_text())
-    feishu = ch_cfg.get("channels", {}).get("feishu", {})
-    app_id = feishu.get("app_id", "")
-    app_secret = feishu.get("app_secret", "")
-    domain = feishu.get("domain", "https://open.feishu.cn")
-
-    if not app_id or not app_secret:
-        print("[ERROR] 飞书 app_id/app_secret 未配置", file=sys.stderr)
-        return None
-    return app_id, app_secret, domain
+    return webhook_url
 
 
 def _parse_report_sections(report_content: str) -> tuple[str, list[tuple[str, str]]]:
@@ -292,58 +268,12 @@ def _parse_report_sections(report_content: str) -> tuple[str, list[tuple[str, st
     return title, sections
 
 
-def _build_card(card_title: str, sections: list[tuple[str, str]],
-                source_info: str = "",
-                max_sections: int = 6) -> dict:
-    """Build a Feishu interactive card from parsed sections."""
-    elements = []
-
-    # Source line if available
-    if source_info:
-        elements.append({
-            "tag": "markdown",
-            "content": source_info,
-        })
-        elements.append({"tag": "hr"})
-
-    # Limit sections to avoid card size limits
-    for heading, content in sections[:max_sections]:
-        elements.append({
-            "tag": "markdown",
-            "content": f"**{heading}**\n{content}",
-        })
-
-    if len(sections) > max_sections:
-        elements.append({
-            "tag": "markdown",
-            "content": "\n...（内容过长，请查看完整报告文件）",
-        })
-
-    elements.append({"tag": "hr"})
-
-    card = {
-        "config": {
-            "wide_screen_mode": True,
-        },
-        "header": {
-            "title": {
-                "content": card_title,
-                "tag": "plain_text",
-            },
-            "template": "blue",
-        },
-        "elements": elements,
-    }
-    return card
-
-
-def push_to_feishu(report_content: str, chat_id: str,
+def push_to_feishu(report_content: str, config: dict,
                    video_info: dict, max_chars: int = 30000) -> bool:
-    """Push report to Feishu group chat as an interactive card."""
-    cfg = _load_feishu_config()
-    if not cfg:
+    """Push report to Feishu group chat via custom bot webhook (v2), as an interactive card."""
+    webhook_url = _load_webhook_url(config)
+    if not webhook_url:
         return False
-    app_id, app_secret, domain = cfg
 
     try:
         import requests
@@ -351,43 +281,78 @@ def push_to_feishu(report_content: str, chat_id: str,
         print("[ERROR] 缺少 requests 模块", file=sys.stderr)
         return False
 
-    token = _get_feishu_token(domain, app_id, app_secret)
-    if not token:
-        return False
-
-    # Build card title from video info
-    date_str = datetime.fromtimestamp(video_info.get("pubdate", 0)).strftime("%Y-%m-%d")
-    owner_name = video_info.get("owner_name", "未知UP主")
-    card_title = f"{date_str}  {owner_name}"
-
     # Parse report into structured sections
     report_title, sections = _parse_report_sections(report_content)
 
-    # Build card - header shows "日期  UP主", body shows source info
-    # Build card - try with all sections first, fall back to fewer if too large
-    for max_s in [8, 6, 4, 2]:
-        card = _build_card(card_title, sections, source_info=report_title, max_sections=max_s)
-        card_json = json.dumps(card, ensure_ascii=False)
-        if len(card_json) <= 28000:  # Feishu card size limit
-            break
+    date_str = datetime.fromtimestamp(video_info.get("pubdate", 0)).strftime("%Y-%m-%d")
+    owner_name = video_info.get("owner_name", "未知UP主")
+    title_str = f"{date_str}  {owner_name}"
 
-    # Send as interactive card message
-    msg_resp = requests.post(
-        f"{domain}/open-apis/im/v1/messages?receive_id_type=chat_id",
-        headers={"Authorization": f"Bearer {token}"},
-        json={
-            "receive_id": chat_id,
-            "msg_type": "interactive",
-            "content": card_json,
+    # Build card elements
+    elements: list[dict] = []
+
+    # Source info
+    source_lines = []
+    if report_title:
+        for line in report_title.split("\n"):
+            line = line.strip()
+            if line.startswith(("视频：", "来源：", "BV号：")):
+                source_lines.append(line)
+    if source_lines:
+        elements.append({
+            "tag": "div",
+            "text": {"tag": "lark_md", "content": "\n".join(source_lines)},
+        })
+        elements.append({"tag": "hr"})
+
+    # Sections as markdown divs
+    max_sections = 8
+    for heading, content in sections[:max_sections]:
+        md_text = f"**{heading}**\n{content}"
+        elements.append({
+            "tag": "div",
+            "text": {"tag": "lark_md", "content": md_text},
+        })
+
+    if len(sections) > max_sections:
+        elements.append({
+            "tag": "div",
+            "text": {"tag": "plain_text", "content": "…（内容过长，请查看完整报告文件）"},
+        })
+
+    # Build card object
+    card = {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": title_str},
+            "template": "blue",
         },
-        timeout=15,
-    )
-    msg_data = msg_resp.json()
-    if msg_data.get("code") != 0:
-        print(f"[ERROR] 飞书卡片发送失败: {msg_data}", file=sys.stderr)
+        "elements": elements,
+    }
+
+    # For v2 webhook: card is a top-level field (NOT nested in content)
+    payload = {"msg_type": "interactive", "card": card}
+    payload_json = json.dumps(payload, ensure_ascii=False)
+
+    # If payload too large, reduce sections
+    if len(payload_json) > 28000:
+        elements = elements[:10]
+        elements.append({
+            "tag": "div",
+            "text": {"tag": "plain_text", "content": "…（内容过长，请查看完整报告文件）"},
+        })
+        card["elements"] = elements
+        payload["card"] = card
+        payload_json = json.dumps(payload, ensure_ascii=False)
+
+    resp = requests.post(webhook_url, data=payload_json.encode("utf-8"),
+                         headers={"Content-Type": "application/json"}, timeout=15)
+    resp_data = resp.json()
+    if resp_data.get("code") != 0 and resp_data.get("StatusCode") != 0:
+        print(f"[ERROR] 飞书 Webhook 发送失败: {resp_data}", file=sys.stderr)
         return False
 
-    print(f"[INFO] 已推送卡片至飞书群聊 {chat_id}", file=sys.stderr)
+    print(f"[INFO] 已推送卡片至飞书群聊 (Webhook)", file=sys.stderr)
     return True
 
 
@@ -437,7 +402,6 @@ def cleanup_video(video_path: Path):
 def process_single_video(video_info: dict, config: dict,
                          dry_run: bool = False,
                          skip_notify: bool = False,
-                         override_chat_id: str | None = None,
                          override_weixin_uid: str | None = None) -> dict:
     """Process a single video through the full pipeline.
 
@@ -522,26 +486,13 @@ def process_single_video(video_info: dict, config: dict,
             report_file = Path(current_state["report_file"])
             report_content = report_file.read_text(encoding="utf-8")
 
-            # Priority: CLI argument > config chat_id > config lark_chat_id (legacy)
-            notify_cfg = config.get("notify", {})
-            chat_id = override_chat_id
-            if not chat_id:
-                chat_id = notify_cfg.get("chat_id", "") or notify_cfg.get("lark_chat_id", "")
-            max_chars = int(notify_cfg.get("max_message_chars", 30000))
-
-            if not chat_id:
-                store.mark(bvid, "notify_err", error="飞书 chat_id 未配置")
-                cleanup_video(video_path)
-                result["status"] = "notify_failed"
-                return result
-
             # Weixin push (CLI arg > config)
             weixin_uid = override_weixin_uid or notify_cfg.get("weixin_user_id", "")
             if weixin_uid and not skip_notify:
                 push_to_weixin(report_content, weixin_uid)
 
-            # Feishu push
-            send_ok = push_to_feishu(report_content, chat_id, video_info, max_chars)
+            # Feishu push via webhook
+            send_ok = push_to_feishu(report_content, config, video_info, max_chars)
             if not send_ok:
                 store.mark(bvid, "notify_err", error="飞书发送失败")
                 cleanup_video(video_path)
@@ -609,10 +560,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="B 站视频 URL（单条模式，跳过 discover）")
     p.add_argument("--no-notify", action="store_true",
                    help="单条模式下不推送飞书")
-    p.add_argument("--latest-only", action="store_true",
-                   help="扫描模式下只处理最新的 1 个视频（定时任务推荐）")
-    p.add_argument("--chat-id", type=str,
-                   help="飞书群聊 ID（覆盖配置文件中的 lark_chat_id）")
+    p.add_argument("--all", action="store_true",
+                   help="扫描所有视频（默认仅取每个UP主最新一条）")
     p.add_argument("--weixin-user-id", type=str,
                    help="微信用户 ID（覆盖配置文件中的 weixin_user_id）")
     args = p.parse_args(argv)
@@ -650,7 +599,6 @@ def main(argv: list[str] | None = None) -> int:
         result = process_single_video(video_info, config,
                                       dry_run=args.dry_run,
                                       skip_notify=skip_notify,
-                                      override_chat_id=args.chat_id,
                                       override_weixin_uid=args.weixin_user_id)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result["status"] in ("done", "done_no_notify", "dry_run") else 1
@@ -664,16 +612,8 @@ def main(argv: list[str] | None = None) -> int:
 
     # Run discover
     from discover import discover_new_videos
-    videos = discover_new_videos(args.config, args.state_file)
-
-    if not videos:
-        print("[INFO] 没有待处理的视频", file=sys.stderr)
-        return 0
-
-    # For cron/daily mode: keep only the single most recent video
-    if args.latest_only:
-        videos = [max(videos, key=lambda v: v.get("pubdate", 0))]
-        print(f"[INFO] latest-only 模式，仅处理最新视频", file=sys.stderr)
+    videos = discover_new_videos(args.config, args.state_file,
+                                 latest_only=not args.all)
 
     print(f"[INFO] 开始处理 {len(videos)} 个视频...", file=sys.stderr)
 
@@ -682,7 +622,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.bvid and video["bvid"] != args.bvid:
             continue
         result = process_single_video(video, config, args.dry_run,
-                                      override_chat_id=args.chat_id,
                                       override_weixin_uid=args.weixin_user_id)
         results.append(result)
 

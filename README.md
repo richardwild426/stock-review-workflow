@@ -38,8 +38,7 @@ watchlist:
   123456: "UP主昵称"
 
 notify:
-  lark_chat_id: "oc_xxxxxx"       # 飞书群聊 ID
-  chat_id: "oc_xxxxxx"            # 飞书群聊 ID（同上，推荐用这个）
+  webhook_url: "https://open.feishu.cn/open-apis/bot/v2/hook/xxxxx"  # 飞书自定义机器人 Webhook
   max_message_chars: 30000        # 消息体最大字符数，超出则发送文件
   weixin_user_id: "xxx@im.wechat" # 微信用户 ID（可选，为空则不推微信）
 
@@ -112,6 +111,6 @@ bilibili-monitor/
 
 - **FunASR 首次运行**：需下载约 2-3GB 模型
 - **分析由 LLM 执行**：pipeline.py 直接调用 ~/.clacky/config.yml 中配置的 OpenAI-compatible API 生成报告
-- **飞书发送**：直接使用 Feishu OpenAPI（读取 ~/.clacky/channels.yml），需配置 app_id/app_secret
+- **飞书发送**：通过飞书自定义机器人 Webhook（v2），需在群聊中添加自定义机器人并配置 webhook_url
 - **微信发送**：通过 openclacky POST /api/channels/weixin/send，需 weixin 渠道处于 running 状态；openclacky 重启后 context_token 可能失效，需给 bot 发一条消息重新获取
 - **Cookie 可选**：公开投稿无需 Cookie；需登录可见的视频才需要配置 cookies.txt

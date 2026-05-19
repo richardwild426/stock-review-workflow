@@ -52,8 +52,13 @@ def _ensure_browser_cookies(data_dir: Path) -> Path | None:
     return None
 
 
-def discover_new_videos(config_path: Path, state_file: Path) -> list[dict]:
+def discover_new_videos(config_path: Path, state_file: Path,
+                        latest_only: bool = True) -> list[dict]:
     """Scan all watched UPs for new videos not yet processed.
+
+    Args:
+        latest_only: If True (default), only take the latest video per UP.
+                     If False, take all videos within lookback window.
 
     Returns list of video dicts ready for pipeline processing.
     """
@@ -107,8 +112,18 @@ def discover_new_videos(config_path: Path, state_file: Path) -> list[dict]:
             for v in videos:
                 # Keep API-returned owner_name (real UP name), don't override with config nickname
                 pass  # owner_name already set from API response
-            all_candidates.extend(videos)
-            print(f"  -> 找到 {len(videos)} 个符合条件的视频", file=sys.stderr)
+
+            # Only keep the latest video per UP (API returns newest first)
+            if latest_only:
+                if videos:
+                    latest = videos[0]
+                    all_candidates.append(latest)
+                    print(f"  -> 最新视频: {latest.get('title', '')} (共 {len(videos)} 个符合条件的视频，仅取最新)", file=sys.stderr)
+                else:
+                    print(f"  -> 无符合条件的视频", file=sys.stderr)
+            else:
+                all_candidates.extend(videos)
+                print(f"  -> 找到 {len(videos)} 个符合条件的视频", file=sys.stderr)
         except Exception as e:
             print(f"  -> 扫描失败: {e}", file=sys.stderr)
 
