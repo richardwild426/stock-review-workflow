@@ -9,6 +9,7 @@
 - **语音转录**：FunASR 高速中文 ASR（10 分钟音频约 22 秒）
 - **结构化摘要**：大盘/板块/操作理念/后市策略 四段分析
 - **飞书推送**：自动发送到指定群聊，每条视频独立推送
+- **微信推送**：可选推送至微信用户（纯文本，需 openclacky weixin 渠道运行中）
 - **交易日过滤**：自动跳过非交易日（周末、法定节假日）
 - **状态机**：支持中断续跑、失败重试
 
@@ -37,8 +38,10 @@ watchlist:
   123456: "UP主昵称"
 
 notify:
-  lark_chat_id: "oc_xxxxxx"
-  max_message_chars: 30000
+  lark_chat_id: "oc_xxxxxx"       # 飞书群聊 ID
+  chat_id: "oc_xxxxxx"            # 飞书群聊 ID（同上，推荐用这个）
+  max_message_chars: 30000        # 消息体最大字符数，超出则发送文件
+  weixin_user_id: "xxx@im.wechat" # 微信用户 ID（可选，为空则不推微信）
 
 monitor:
   max_pages: 3
@@ -110,4 +113,5 @@ bilibili-monitor/
 - **FunASR 首次运行**：需下载约 2-3GB 模型
 - **分析由 LLM 执行**：pipeline.py 直接调用 ~/.clacky/config.yml 中配置的 OpenAI-compatible API 生成报告
 - **飞书发送**：直接使用 Feishu OpenAPI（读取 ~/.clacky/channels.yml），需配置 app_id/app_secret
+- **微信发送**：通过 openclacky POST /api/channels/weixin/send，需 weixin 渠道处于 running 状态；openclacky 重启后 context_token 可能失效，需给 bot 发一条消息重新获取
 - **Cookie 可选**：公开投稿无需 Cookie；需登录可见的视频才需要配置 cookies.txt

@@ -391,6 +391,39 @@ def push_to_feishu(report_content: str, chat_id: str,
     return True
 
 
+def push_to_weixin(report_content: str, user_id: str) -> bool:
+    """Push report to a Weixin user via openclacky channel API."""
+    if not user_id:
+        print("[ERROR] 微信 user_id 未配置", file=sys.stderr)
+        return False
+
+    try:
+        import requests
+    except ImportError:
+        print("[ERROR] 缺少 requests 模块", file=sys.stderr)
+        return False
+
+    # Truncate if too long (Weixin has message size limits)
+    max_len = 20000
+    if len(report_content) > max_len:
+        report_content = report_content[:max_len] + "\n...（内容过长，已截断）"
+
+    resp = requests.post(
+        "http://127.0.0.1:7070/api/channels/weixin/send",
+        headers={"Content-Type": "application/json"},
+        json={"message": report_content, "user_id": user_id},
+        timeout=30,
+    )
+    data = resp.json()
+    if resp.status_code == 200 and data.get("ok"):
+        print(f"[INFO] 已推送至微信用户 {user_id[:12]}...", file=sys.stderr)
+        return True
+
+    error = data.get("message", data.get("error", "未知错误"))
+    print(f"[ERROR] 微信推送失败 (HTTP {resp.status_code}): {error}", file=sys.stderr)
+    return False
+
+
 def cleanup_video(video_path: Path):
     """Remove downloaded video file after processing."""
     try:
@@ -403,7 +436,9 @@ def cleanup_video(video_path: Path):
 
 def process_single_video(video_info: dict, config: dict,
                          dry_run: bool = False,
-                         skip_notify: bool = False) -> dict:
+                         skip_notify: bool = False,
+                         override_chat_id: str | None = None,
+                         override_weixin_uid: str | None = None) -> dict:
     """Process a single video through the full pipeline.
 
     Returns a result dict with status and details.
@@ -487,8 +522,11 @@ def process_single_video(video_info: dict, config: dict,
             report_file = Path(current_state["report_file"])
             report_content = report_file.read_text(encoding="utf-8")
 
+            # Priority: CLI argument > config chat_id > config lark_chat_id (legacy)
             notify_cfg = config.get("notify", {})
-            chat_id = notify_cfg.get("lark_chat_id", "")
+            chat_id = override_chat_id
+            if not chat_id:
+                chat_id = notify_cfg.get("chat_id", "") or notify_cfg.get("lark_chat_id", "")
             max_chars = int(notify_cfg.get("max_message_chars", 30000))
 
             if not chat_id:
@@ -497,6 +535,12 @@ def process_single_video(video_info: dict, config: dict,
                 result["status"] = "notify_failed"
                 return result
 
+            # Weixin push (CLI arg > config)
+            weixin_uid = override_weixin_uid or notify_cfg.get("weixin_user_id", "")
+            if weixin_uid and not skip_notify:
+                push_to_weixin(report_content, weixin_uid)
+
+            # Feishu push
             send_ok = push_to_feishu(report_content, chat_id, video_info, max_chars)
             if not send_ok:
                 store.mark(bvid, "notify_err", error="飞书发送失败")
@@ -565,6 +609,12 @@ def main(argv: list[str] | None = None) -> int:
                    help="B 站视频 URL（单条模式，跳过 discover）")
     p.add_argument("--no-notify", action="store_true",
                    help="单条模式下不推送飞书")
+    p.add_argument("--latest-only", action="store_true",
+                   help="扫描模式下只处理最新的 1 个视频（定时任务推荐）")
+    p.add_argument("--chat-id", type=str,
+                   help="飞书群聊 ID（覆盖配置文件中的 lark_chat_id）")
+    p.add_argument("--weixin-user-id", type=str,
+                   help="微信用户 ID（覆盖配置文件中的 weixin_user_id）")
     args = p.parse_args(argv)
 
     if not args.config.exists():
@@ -599,7 +649,9 @@ def main(argv: list[str] | None = None) -> int:
         skip_notify = args.no_notify
         result = process_single_video(video_info, config,
                                       dry_run=args.dry_run,
-                                      skip_notify=skip_notify)
+                                      skip_notify=skip_notify,
+                                      override_chat_id=args.chat_id,
+                                      override_weixin_uid=args.weixin_user_id)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result["status"] in ("done", "done_no_notify", "dry_run") else 1
 
@@ -618,13 +670,20 @@ def main(argv: list[str] | None = None) -> int:
         print("[INFO] 没有待处理的视频", file=sys.stderr)
         return 0
 
+    # For cron/daily mode: keep only the single most recent video
+    if args.latest_only:
+        videos = [max(videos, key=lambda v: v.get("pubdate", 0))]
+        print(f"[INFO] latest-only 模式，仅处理最新视频", file=sys.stderr)
+
     print(f"[INFO] 开始处理 {len(videos)} 个视频...", file=sys.stderr)
 
     results = []
     for video in videos:
         if args.bvid and video["bvid"] != args.bvid:
             continue
-        result = process_single_video(video, config, args.dry_run)
+        result = process_single_video(video, config, args.dry_run,
+                                      override_chat_id=args.chat_id,
+                                      override_weixin_uid=args.weixin_user_id)
         results.append(result)
 
     # Summary
