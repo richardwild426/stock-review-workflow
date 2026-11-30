@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
+import time
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -104,12 +106,12 @@ def call_llm(system_prompt: str, user_content: str,
               model_config: dict | None = None) -> str:
     """Call LLM API to generate analysis report.
 
-    Uses model config from ~/.clacky/config.yml by default.
+    Uses model config from config/llm.yml by default.
     """
-    cfg_file = Path.home() / ".clacky" / "config.yml"
+    cfg_file = Path(__file__).resolve().parent.parent / "config" / "llm.yml"
     if not model_config:
         if not cfg_file.exists():
-            raise RuntimeError(f"Clacky config not found: {cfg_file}")
+            raise RuntimeError(f"LLM config not found: {cfg_file}")
         clacky_cfg = yaml.safe_load(cfg_file.read_text())
         models = clacky_cfg.get("models", [])
         # Use first model, prefer qwen or default
@@ -143,19 +145,45 @@ def call_llm(system_prompt: str, user_content: str,
             {"role": "user", "content": user_content},
         ],
         "temperature": 0.3,
-        "max_tokens": 4000,
+        "max_tokens": 32000,
     }
 
-    resp = requests.post(api_url, headers=headers, json=payload, timeout=120)
-    resp.raise_for_status()
-    data = resp.json()
+    last_error = None
+    for attempt in range(3):
+        try:
+            resp = requests.post(api_url, headers=headers, json=payload, timeout=120)
+            resp.raise_for_status()
+            data = resp.json()
+            break
+        except requests.RequestException as exc:
+            last_error = exc
+            if attempt == 2:
+                raise
+            wait_seconds = 2 ** attempt
+            print(
+                f"[WARN] LLM 请求失败，第 {attempt + 1} 次重试前等待 {wait_seconds}s: {exc}",
+                file=sys.stderr,
+            )
+            time.sleep(wait_seconds)
+    else:
+        raise last_error or RuntimeError("LLM request failed")
 
     # Extract response content
     choices = data.get("choices", [])
     if not choices:
         raise RuntimeError(f"LLM returned empty response: {data}")
 
-    return choices[0].get("message", {}).get("content", "")
+    message = choices[0].get("message", {})
+    content = message.get("content", "") or ""
+    # Fallback: some models return reasoning in 'reasoning' field instead of content
+    if not content.strip():
+        reasoning = message.get("reasoning", "") or ""
+        if reasoning.strip():
+            content = reasoning.strip()
+            print(f"[WARN] LLM 返回空 content，使用 reasoning 字段作为内容", file=sys.stderr)
+        else:
+            raise RuntimeError(f"LLM returned empty content: {data}")
+    return content
 
 
 def analyze_and_report(subtitle_file: Path, bvid: str,
@@ -217,6 +245,7 @@ def _parse_report_sections(report_content: str) -> tuple[str, list[tuple[str, st
     """Parse report into title and (heading, content) sections.
 
     Returns (title, [(heading, content), ...]).
+    Handles both Markdown headings (## heading) and Chinese numeral headings (一、heading).
     """
     lines = report_content.split("\n")
     title = ""
@@ -226,6 +255,9 @@ def _parse_report_sections(report_content: str) -> tuple[str, list[tuple[str, st
 
     header_lines: list[str] = []
     started = False
+
+    # Chinese numeral pattern for section headings (with or without bold markers)
+    cn_num_pattern = re.compile(r'^\*{0,2}[一二三四五六七八九十]+、\s*(.+?)\*{0,2}$')
 
     for line in lines:
         # Extract title from first H1
@@ -238,24 +270,33 @@ def _parse_report_sections(report_content: str) -> tuple[str, list[tuple[str, st
             continue
         if line.strip() == "" and not started:
             continue
-        # H2/H3 headings mark section boundaries
-        if line.startswith("### ") or line.startswith("## "):
+        
+        # Check for section heading patterns
+        heading_match = None
+        
+        # Markdown headings (#, ##, or ###). The report title is consumed above;
+        # later single-hash headings are section headings such as "# 一、...".
+        if line.startswith("### ") or line.startswith("## ") or line.startswith("# "):
             started = True
+            heading_match = line.lstrip("#").strip()
+        # Chinese numeral headings (一、大盘核心判断) — always check, not just after started
+        else:
+            m = cn_num_pattern.match(line.strip())
+            if m:
+                heading_match = m.group(0)
+        
+        if heading_match:
+            # Save previous section
             if current_heading and current_body:
                 sections.append((current_heading, "\n".join(current_body).strip()))
-            current_heading = line.lstrip("#").strip()
+            current_heading = heading_match
             current_body = []
             continue
-        if line.startswith("## "):
-            started = True
-            if current_heading and current_body:
-                sections.append((current_heading, "\n".join(current_body).strip()))
-            current_heading = line.lstrip("#").strip()
-            current_body = []
-            continue
+        
         started = True
         current_body.append(line)
 
+    # Save last section
     if current_heading and current_body:
         sections.append((current_heading, "\n".join(current_body).strip()))
 
@@ -356,8 +397,134 @@ def push_to_feishu(report_content: str, config: dict,
     return True
 
 
-def push_to_weixin(report_content: str, user_id: str) -> bool:
-    """Push report to a Weixin user via openclacky channel API."""
+def _format_weixin_message(report_content: str, video_info: dict) -> str:
+    """Format report content for Weixin with best-practice styling."""
+    report_title, sections = _parse_report_sections(report_content)
+
+    date_str = datetime.fromtimestamp(video_info.get("pubdate", 0)).strftime("%Y-%m-%d")
+    owner_name = video_info.get("owner_name", "未知UP主")
+
+    # Chinese numeral mapping
+    cn_nums = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"]
+
+    lines = []
+
+    # Header
+    lines.append(f"■ {date_str} 复盘 · {owner_name}")
+    lines.append("")
+
+    # Source info
+    source_added = False
+    if report_title:
+        for line in report_title.split("\n"):
+            line = line.strip()
+            if line.startswith(("视频：", "来源：", "BV号：")):
+                lines.append(line)
+                source_added = True
+    if source_added:
+        lines.append("")
+    lines.append("──────────────")
+    lines.append("")
+
+    # Sections
+    max_sections = 10
+    for i, (heading, content) in enumerate(sections[:max_sections], 1):
+        cn_num = cn_nums[i - 1] if i <= 10 else str(i)
+
+        # Remove existing numbering from heading if present (e.g., "一、" or "1.")
+        clean_heading = heading
+        clean_heading = re.sub(r'^[一二三四五六七八九十]+、\s*', '', clean_heading)
+        clean_heading = re.sub(r'^\d+[.、]\s*', '', clean_heading)
+
+        # Section title
+        lines.append(f"■ {cn_num}、{clean_heading}")
+        lines.append("")
+
+        # Parse sub-items by ◆
+        content_text = content.strip()
+
+        if "◆" in content_text:
+            sub_items = content_text.split("◆")
+        else:
+            # Split by bullet markers or sentences
+            sub_items = content_text.split("\n")
+            sub_items = [s.strip().lstrip("•-*.· ") for s in sub_items if s.strip()]
+
+        for sub in sub_items:
+            sub = sub.strip()
+            if not sub:
+                continue
+
+            # Split long sub-items into smaller paragraphs (~60 chars per line)
+            if "：" in sub:
+                key, val = sub.split("：", 1)
+                key = key.strip().lstrip("•-*.· ")
+                val = val.strip()
+
+                if val:
+                    lines.append(f"  ◆ {key}：")
+                    # Break long value into chunks
+                    if len(val) > 80:
+                        chunks = _break_text(val, chunk_size=70)
+                        for chunk in chunks:
+                            lines.append(f"    {chunk}")
+                    else:
+                        lines.append(f"    {val}")
+                else:
+                    # Header-only item (no content after colon)
+                    lines.append(f"  ◆ {key}")
+            else:
+                # No colon, treat as content paragraph
+                text = sub.lstrip("•-*.· ")
+                if len(text) > 80:
+                    chunks = _break_text(text, chunk_size=70)
+                    for chunk in chunks:
+                        lines.append(f"  {chunk}")
+                else:
+                    lines.append(f"  {text}")
+
+            lines.append("")
+
+        lines.append("──────────────")
+        lines.append("")
+
+    if len(sections) > max_sections:
+        lines.append("…（内容过长，请查看完整报告文件）")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def _break_text(text: str, chunk_size: int = 70) -> list[str]:
+    """Break long text into readable chunks at natural boundaries."""
+    if len(text) <= chunk_size:
+        return [text]
+
+    chunks = []
+    remaining = text
+
+    while len(remaining) > chunk_size:
+        # Find best break point near chunk_size
+        break_pos = chunk_size
+
+        # Try to break at sentence endings
+        for punct in ["。", "；", "，", "！", "？"]:
+            pos = remaining.rfind(punct, 0, break_pos + 10)
+            if pos > chunk_size // 2:
+                break_pos = pos + 1
+                break
+
+        chunks.append(remaining[:break_pos].strip())
+        remaining = remaining[break_pos:].strip()
+
+    if remaining:
+        chunks.append(remaining)
+
+    return chunks
+
+
+def push_to_weixin(report_content: str, user_id: str, video_info: dict) -> bool:
+    """Push report to a Weixin user via openclacky channel API with formatted styling."""
     if not user_id:
         print("[ERROR] 微信 user_id 未配置", file=sys.stderr)
         return False
@@ -368,15 +535,18 @@ def push_to_weixin(report_content: str, user_id: str) -> bool:
         print("[ERROR] 缺少 requests 模块", file=sys.stderr)
         return False
 
+    # Format message with structured styling
+    formatted_msg = _format_weixin_message(report_content, video_info)
+
     # Truncate if too long (Weixin has message size limits)
     max_len = 20000
-    if len(report_content) > max_len:
-        report_content = report_content[:max_len] + "\n...（内容过长，已截断）"
+    if len(formatted_msg) > max_len:
+        formatted_msg = formatted_msg[:max_len] + "\n\n…（内容过长，已截断）"
 
     resp = requests.post(
         "http://127.0.0.1:7070/api/channels/weixin/send",
         headers={"Content-Type": "application/json"},
-        json={"message": report_content, "user_id": user_id},
+        json={"message": formatted_msg, "user_id": user_id},
         timeout=30,
     )
     data = resp.json()
@@ -402,7 +572,8 @@ def cleanup_video(video_path: Path):
 def process_single_video(video_info: dict, config: dict,
                          dry_run: bool = False,
                          skip_notify: bool = False,
-                         override_weixin_uid: str | None = None) -> dict:
+                         override_weixin_uid: str | None = None,
+                         force: bool = False) -> dict:
     """Process a single video through the full pipeline.
 
     Returns a result dict with status and details.
@@ -411,6 +582,8 @@ def process_single_video(video_info: dict, config: dict,
     store = StateStore(DATA_DIR / "state.json")
     result = {"bvid": bvid, "title": video_info.get("title", ""), "status": "pending"}
     video_path = None
+    notify_cfg = config.get("notify", {})
+    max_chars = notify_cfg.get("max_message_chars", 30000)
 
     if dry_run:
         print(f"[DRY RUN] 跳过处理: {bvid} - {video_info.get('title', '')}",
@@ -463,7 +636,16 @@ def process_single_video(video_info: dict, config: dict,
 
         # Step 3: Analyze (LLM generates report)
         current_state = store.get(bvid)
-        if current_state and current_state.get("status") == "transcribed":
+        can_analyze = (
+            current_state
+            and current_state.get("subtitle_file")
+            and Path(current_state["subtitle_file"]).exists()
+            and current_state.get("status") in (
+                "transcribed", "analyze_err", "notify_err", "done"
+            )
+            and (current_state.get("status") != "done" or force)
+        )
+        if can_analyze:
             report_file = analyze_and_report(
                 Path(current_state["subtitle_file"]), bvid, video_info
             )
@@ -476,20 +658,24 @@ def process_single_video(video_info: dict, config: dict,
 
         # Step 4: Push to Feishu (skip if single-video mode with skip_notify)
         current_state = store.get(bvid)
-        if current_state and current_state.get("status") == "analyzed":
+        should_push = (current_state and current_state.get("status") == "analyzed") or \
+                      (force and current_state and current_state.get("status") == "done" and
+                       current_state.get("report_file"))
+        if should_push:
             if skip_notify:
                 print(f"[INFO] 跳过飞书推送 (单条模式)", file=sys.stderr)
                 cleanup_video(video_path)
                 result["status"] = "done_no_notify"
                 return result
 
+            notify_cfg = config.get("notify", {})
             report_file = Path(current_state["report_file"])
             report_content = report_file.read_text(encoding="utf-8")
 
             # Weixin push (CLI arg > config)
             weixin_uid = override_weixin_uid or notify_cfg.get("weixin_user_id", "")
             if weixin_uid and not skip_notify:
-                push_to_weixin(report_content, weixin_uid)
+                push_to_weixin(report_content, weixin_uid, video_info)
 
             # Feishu push via webhook
             send_ok = push_to_feishu(report_content, config, video_info, max_chars)
@@ -560,6 +746,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="B 站视频 URL（单条模式，跳过 discover）")
     p.add_argument("--no-notify", action="store_true",
                    help="单条模式下不推送飞书")
+    p.add_argument("--force", action="store_true",
+                   help="强制重新处理（包括重新推送），即使状态已是 done")
     p.add_argument("--all", action="store_true",
                    help="扫描所有视频（默认仅取每个UP主最新一条）")
     p.add_argument("--weixin-user-id", type=str,
@@ -599,7 +787,8 @@ def main(argv: list[str] | None = None) -> int:
         result = process_single_video(video_info, config,
                                       dry_run=args.dry_run,
                                       skip_notify=skip_notify,
-                                      override_weixin_uid=args.weixin_user_id)
+                                      override_weixin_uid=args.weixin_user_id,
+                                      force=args.force)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result["status"] in ("done", "done_no_notify", "dry_run") else 1
 
