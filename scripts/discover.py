@@ -53,12 +53,12 @@ def _ensure_browser_cookies(data_dir: Path) -> Path | None:
 
 
 def discover_new_videos(config_path: Path, state_file: Path,
-                        latest_only: bool = True) -> list[dict]:
+                        latest_only: bool = False) -> list[dict]:
     """Scan all watched UPs for new videos not yet processed.
 
     Args:
-        latest_only: If True (default), only take the latest video per UP.
-                     If False, take all videos within lookback window.
+        latest_only: If True, only take the latest video per UP.
+                     If False (default), take all videos within lookback window.
 
     Returns list of video dicts ready for pipeline processing.
     """
@@ -75,6 +75,7 @@ def discover_new_videos(config_path: Path, state_file: Path,
     lookback_days = int(monitor_cfg.get("lookback_days", DEFAULT_LOOKBACK_DAYS))
     min_duration = int(monitor_cfg.get("min_duration", DEFAULT_MIN_DURATION))
     max_retries = int((cfg.get("discover") or {}).get("max_retries", DEFAULT_MAX_RETRIES))
+    title_exclude_keywords = list((cfg.get("discover") or {}).get("title_exclude_keywords", []))
 
     store = StateStore(state_file)
 
@@ -109,9 +110,17 @@ def discover_new_videos(config_path: Path, state_file: Path,
             )
             # Filter by minimum duration
             videos = [v for v in videos if v["duration"] >= min_duration]
-            for v in videos:
-                # Keep API-returned owner_name (real UP name), don't override with config nickname
-                pass  # owner_name already set from API response
+
+            # Filter by title exclude keywords
+            if title_exclude_keywords:
+                original_count = len(videos)
+                videos = [
+                    v for v in videos
+                    if not any(kw in v.get("title", "") for kw in title_exclude_keywords)
+                ]
+                excluded_count = original_count - len(videos)
+                if excluded_count > 0:
+                    print(f"  -> 标题过滤排除 {excluded_count} 个视频", file=sys.stderr)
 
             # Only keep the latest video per UP (API returns newest first)
             if latest_only:
@@ -123,7 +132,7 @@ def discover_new_videos(config_path: Path, state_file: Path,
                     print(f"  -> 无符合条件的视频", file=sys.stderr)
             else:
                 all_candidates.extend(videos)
-                print(f"  -> 找到 {len(videos)} 个符合条件的视频", file=sys.stderr)
+                print(f"  -> 找到 {len(videos)} 个待处理视频", file=sys.stderr)
         except Exception as e:
             print(f"  -> 扫描失败: {e}", file=sys.stderr)
 

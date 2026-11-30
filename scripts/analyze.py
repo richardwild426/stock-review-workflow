@@ -3,7 +3,7 @@
 
 This module is kept for backward compatibility. The actual LLM analysis
 is now handled directly by pipeline.py's analyze_and_report() function,
-which calls the LLM API configured in ~/.clacky/config.yml.
+which calls the LLM API configured in config/llm.yml.
 
 Usage:
   python3 scripts/analyze.py --bvid BVxxx --subtitle-file data/subtitles/xxx.txt
