@@ -31,6 +31,11 @@ NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 VIDEO_INFO_URL = "https://api.bilibili.com/x/web-interface/view"
 WBI_ARC_SEARCH_URL = "https://api.bilibili.com/x/space/wbi/arc/search"
 
+# B站 2026-12 起概率性风控：code=-352「风控校验失败」/ -412（请求被拦截）
+# 实测同进程内紧接着重试通常能过，故仅对这两个码做指数退避重试，其余照旧抛出
+RETRYABLE_API_CODES = {-352, -412}
+DEFAULT_RETRY_BACKOFF = [5, 10, 20]
+
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -72,11 +77,15 @@ class BiliAPI:
     """Bilibili API client with automatic WBI key management."""
 
     def __init__(self, cache_dir: Path | None = None,
-                 cookies_file: Path | str | None = None):
+                 cookies_file: Path | str | None = None,
+                 retry_backoff: list[int] | None = None):
         import http.cookiejar
 
         self.session = requests.Session()
         self.session.headers.update(HEADERS)
+
+        # -352/-412 风控重试的退避间隔（秒），如 [5, 10, 20] 表示最多 3 次重试
+        self.retry_backoff = list(retry_backoff) if retry_backoff else list(DEFAULT_RETRY_BACKOFF)
 
         # Load cookies from file if provided (Mozilla/Netscape format)
         if cookies_file:
@@ -186,17 +195,44 @@ class BiliAPI:
             "pn": pn,
             "ps": ps,
             "order": order,
+            # B站 2026-12 起：不带 web_location 的 wbi/arc/search 会被风控
+            # 直接返回 code=-352「风控校验失败」
+            "web_location": 1550101,
         }
-        signed = _enc_wbi(dict(params), self._img_key, self._sub_key)
 
-        resp = self.session.get(WBI_ARC_SEARCH_URL, params=signed, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
+        # -352/-412 风控为概率性拦截，同进程内紧接着重试通常可过
+        last_code = None
+        last_message = None
+        for attempt in range(len(self.retry_backoff) + 1):
+            signed = _enc_wbi(dict(params), self._img_key, self._sub_key)
+            resp = self.session.get(WBI_ARC_SEARCH_URL, params=signed, timeout=15)
+            resp.raise_for_status()
+            data = resp.json()
 
-        if data.get("code") != 0:
+            code = data.get("code")
+            if code == 0:
+                break
+
+            last_code = code
+            last_message = data.get("message")
+
+            if code not in RETRYABLE_API_CODES:
+                raise RuntimeError(
+                    f"API error for uid={uid}: code={code}, "
+                    f"message={last_message}"
+                )
+
+            if attempt < len(self.retry_backoff):
+                wait = self.retry_backoff[attempt]
+                print(f"[WARN] 投稿列表 -352 风控，第 {attempt + 1} 次重试（等 {wait}s）"
+                      f" [uid={uid} code={code} message={last_message}]",
+                      file=sys.stderr)
+                time.sleep(wait)
+        else:
             raise RuntimeError(
-                f"API error for uid={uid}: code={data.get('code')}, "
-                f"message={data.get('message')}"
+                f"API error for uid={uid}: code={last_code}, "
+                f"message={last_message}（重试 {len(self.retry_backoff)} 次 "
+                f"仍失败，建议稍后补跑该 UP 主）"
             )
 
         vlist = data.get("data", {}).get("list", {}).get("vlist", [])
